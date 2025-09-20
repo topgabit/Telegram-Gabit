@@ -1,0 +1,742 @@
+# -*- coding: utf-8 -*-
+"""
+Полнофункциональный бот:
+- Расписание группы 114А (просмотр, /now, напоминания)
+- Встречи (назначение, напоминания)
+- Заявки на презентации (пользователи оставляют; админ просматривает)
+- Brawl flow: "Да, буду!" / "Возможно", статистика, напоминания
+- Админ-панель: просмотреть заявки/встречи/сообщения, править расписание
+- SQLite для хранения данных
+Требует python-telegram-bot >= 20
+"""
+import logging
+import sqlite3
+import json
+from datetime import datetime, timedelta, time, date
+from typing import Optional, List, Dict, Any
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+    KeyboardButton,
+)
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
+
+# ============ НАСТРОЙКИ ============
+BOT_TOKEN = "8245626967:AAG7qCR-pu2gnzfV1dt_d-_gUgdsr5KTqsk"  # замените
+ADMIN_CHAT_ID = "7941454214"  # замените на свой id (строка или число)
+DB_PATH = "bot_data.sqlite"
+GROUP = "114A"  # твоя постоянная группа
+# ===================================
+
+# Logger
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# Reply keyboard (главное меню)
+main_menu = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("🏠 Главная"), KeyboardButton("📅 Расписание")],
+        [KeyboardButton("⌛ Сейчас"), KeyboardButton("🕒 Мои напоминания")],
+        [KeyboardButton("🤝 Встречи"), KeyboardButton("📝 Заявка: презентация")],
+        [KeyboardButton("🎮 Brawl"), KeyboardButton("⚙️ Настройки")]
+    ],
+    resize_keyboard=True
+)
+
+# Inline админ-панель
+def admin_panel_inline():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📥 Заявки (презентации)", callback_data='admin_view_requests')],
+        [InlineKeyboardButton("📆 Встречи", callback_data='admin_view_meetings')],
+        [InlineKeyboardButton("💬 Сообщения", callback_data='admin_view_msgs')],
+        [InlineKeyboardButton("🗂 Управление расписанием", callback_data='admin_edit_schedule')],
+        [InlineKeyboardButton("❌ Сброс БД", callback_data='admin_reset_db')],
+    ])
+
+
+# ------------------ БАЗА ДАННЫХ ------------------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        chat_id INTEGER PRIMARY KEY,
+        username TEXT,
+        first_name TEXT,
+        reminders_enabled INTEGER DEFAULT 1
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS brawl_games (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT,
+        chat_id INTEGER,
+        game_time TEXT,
+        status TEXT, -- 'yes' or 'maybe'
+        created_at TEXT
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS meetings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        creator_chat_id INTEGER,
+        title TEXT,
+        info TEXT,
+        meeting_time TEXT,
+        created_at TEXT
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS ppt_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        requester_chat_id INTEGER,
+        topic TEXT,
+        deadline TEXT,
+        note TEXT,
+        status TEXT DEFAULT 'new',
+        created_at TEXT
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id INTEGER,
+        username TEXT,
+        text TEXT,
+        created_at TEXT
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS schedule (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_name TEXT,
+        weekday INTEGER,  -- 0=Monday .. 6=Sunday
+        start_time TEXT,  -- "08:00"
+        end_time TEXT,    -- "08:50"
+        subject TEXT,
+        room TEXT
+    )""")
+    conn.commit()
+    conn.close()
+
+
+def db_execute(query: str, params: tuple = (), fetch: bool = False):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(query, params)
+    data = None
+    if fetch:
+        data = cur.fetchall()
+    conn.commit()
+    conn.close()
+    return data
+
+
+# ------------------ УТИЛИТЫ РАСПИСАНИЯ ------------------
+def default_schedule_fill():
+    """
+    Заполняет пример расписания для группы GROUP (114A).
+    Замените/дополните записи через админ-панель или напрямую в БД.
+    """
+    # проверим, есть ли расписание
+    rows = db_execute("SELECT id FROM schedule WHERE group_name=? LIMIT 1", (GROUP,), fetch=True)
+    if rows:
+        return
+    # Пример: (нужно заменить на реальное расписание)
+    example = [
+        # weekday: 0=Monday ... 6=Sunday
+        (0, "08:00", "08:50", "Медицина тарихы", "326"),  # понедельник
+        (0, "10:00", "10:50", "Микробиология", "325"),
+        (0, "11:00", "11:50", "Микробиология", "325"),
+        (1, "08:00", "08:50", "Физиология", "512"),  # вторник
+        (1, "09:00", "09:50", "Физиология", "512"),
+        (2, "11:00", "11:50", "Медициналық химия", "315"),  # среда
+        (3, "08:00", "08:50", "Иммунология", "518"),  # четверг
+        (4, "14:00", "14:50", "Анатомия", "405"),  # пятница
+    ]
+    for wd, st, en, subj, room in example:
+        db_execute(
+            "INSERT INTO schedule (group_name, weekday, start_time, end_time, subject, room) VALUES (?,?,?,?,?,?)",
+            (GROUP, wd, st, en, subj, room)
+        )
+
+
+def get_schedule_for_day(group: str, day: date) -> List[Dict[str, Any]]:
+    wd = day.weekday()  # 0..6
+    rows = db_execute(
+        "SELECT start_time, end_time, subject, room FROM schedule WHERE group_name=? AND weekday=? ORDER BY start_time",
+        (group, wd), fetch=True
+    )
+    result = []
+    for st, en, subj, room in rows:
+        result.append({"start": st, "end": en, "subject": subj, "room": room})
+    return result
+
+
+def parse_time_str(t: str) -> time:
+    return datetime.strptime(t, "%H:%M").time()
+
+
+def find_current_and_next(schedule_list: List[Dict[str, Any]]) -> (Optional[Dict], Optional[Dict]):
+    now = datetime.now()
+    current = None
+    nxt = None
+    for i, item in enumerate(schedule_list):
+        st = datetime.combine(now.date(), parse_time_str(item["start"]))
+        en = datetime.combine(now.date(), parse_time_str(item["end"]))
+        if st <= now <= en:
+            current = item
+            nxt = schedule_list[i + 1] if i + 1 < len(schedule_list) else None
+            return current, nxt
+        if now < st:
+            nxt = item
+            return None, nxt
+    return None, None
+
+
+# ------------------ HANDLERS ------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat_id = update.effective_chat.id
+    # register user
+    db_execute(
+        "INSERT OR REPLACE INTO users (chat_id, username, first_name) VALUES (?, ?, ?)",
+        (chat_id, user.username or "", user.first_name or "")
+    )
+    # store welcome message log
+    db_execute(
+        "INSERT INTO messages (chat_id, username, text, created_at) VALUES (?,?,?,?)",
+        (chat_id, user.username or "", "/start", datetime.now().isoformat())
+    )
+
+    # меню
+    if str(chat_id) == str(ADMIN_CHAT_ID):
+        await update.message.reply_text(
+            f"Привет, Админ {user.first_name}! 👑",
+            reply_markup=main_menu
+        )
+        await update.message.reply_text("Панель администратора:", reply_markup=admin_panel_inline())
+    else:
+        await update.message.reply_text(
+            f"Привет, {user.first_name}! Я твой помощник — расписание, встречи и Brawl. Выбирай в меню 👇",
+            reply_markup=main_menu
+        )
+        # после первого /start — по умолчанию заводим напоминания на сегодня, если включены
+        # (создадим jobs на сьогодні для данного пользователя)
+        await schedule_daily_class_reminders_for_user(context.application, chat_id)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "/start — начать\n/now — показать текущую пару\n/rasp — расписание на сегодня/завтра\n/myprefs — мои настройки\n/admin — (для админа) панель"
+    )
+
+
+async def rasp_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Показываем расписание на сегодня и на завтра (2 варианта кнопок)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Сегодня", callback_data="rasp_today")],
+        [InlineKeyboardButton("Завтра", callback_data="rasp_tomorrow")]
+    ])
+    await update.message.reply_text("Выбери день:", reply_markup=kb)
+
+
+async def now_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Покажем текущую пару для GROUP
+    sch = get_schedule_for_day(GROUP, date.today())
+    current, nxt = find_current_and_next(sch)
+    if current:
+        st = current["start"]
+        en = current["end"]
+        subj = current["subject"]
+        room = current["room"]
+        en_dt = datetime.combine(date.today(), parse_time_str(en))
+        left = en_dt - datetime.now()
+        minutes_left = int(left.total_seconds() // 60)
+        text = f"⌛ Сейчас идёт:\n{subj}\nАудитория: {room}\nВремя: {st} - {en}\nДо конца пары: {minutes_left} мин."
+        if nxt:
+            text += f"\n\nСледующая: {nxt['subject']} ({nxt['start']}-{nxt['end']})"
+    else:
+        if nxt:
+            text = f"Сейчас пар нет. Следующая: {nxt['subject']} ({nxt['start']}-{nxt['end']}) в аудитории {nxt['room']}"
+        else:
+            text = "Сегодня больше пар нет."
+    await update.message.reply_text(text)
+
+
+# ---------- Административные команды ----------
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if str(chat_id) != str(ADMIN_CHAT_ID):
+        await update.message.reply_text("Доступ запрещён.")
+        return
+    await update.message.reply_text("Панель администратора:", reply_markup=admin_panel_inline())
+
+
+# ---------- CallbackQuery handler ----------
+async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+    await query.answer()
+    user = query.from_user
+    chat_id = str(user.id)
+
+    # Расписание
+    if data == "rasp_today":
+        sch = get_schedule_for_day(GROUP, date.today())
+        if not sch:
+            await query.edit_message_text("На сегодня пар нет.")
+            return
+        text = f"📅 Расписание {GROUP} — Сегодня ({date.today().strftime('%A')})\n\n"
+        for it in sch:
+            text += f"{it['start']} - {it['end']} | {it['subject']} (ауд. {it['room']})\n"
+        await query.edit_message_text(text)
+        return
+    if data == "rasp_tomorrow":
+        day = date.today() + timedelta(days=1)
+        sch = get_schedule_for_day(GROUP, day)
+        if not sch:
+            await query.edit_message_text("На завтра пар нет.")
+            return
+        text = f"📅 Расписание {GROUP} — Завтра ({day.strftime('%A')})\n\n"
+        for it in sch:
+            text += f"{it['start']} - {it['end']} | {it['subject']} (ауд. {it['room']})\n"
+        await query.edit_message_text(text)
+        return
+
+    # admin inline handlers
+    if data == 'admin_view_requests':
+        if str(query.from_user.id) != str(ADMIN_CHAT_ID):
+            await query.edit_message_text("Доступ только администратору.")
+            return
+        rows = db_execute("SELECT id, requester_chat_id, topic, deadline, note, status, created_at FROM ppt_requests ORDER BY created_at DESC", fetch=True)
+        if not rows:
+            await query.edit_message_text("Нет заявок на презентации.")
+            return
+        text = "📥 Заявки на презентации:\n\n"
+        for r in rows:
+            text += f"ID:{r[0]} — Тема:{r[2]} — Дедлайн:{r[3]} — Статус:{r[5]}\n{r[4]}\n---\n"
+        await query.edit_message_text(text)
+        return
+
+    if data == 'admin_view_meetings':
+        if str(query.from_user.id) != str(ADMIN_CHAT_ID):
+            await query.edit_message_text("Доступ только администратору.")
+            return
+        rows = db_execute("SELECT id, creator_chat_id, title, info, meeting_time, created_at FROM meetings ORDER BY meeting_time DESC", fetch=True)
+        if not rows:
+            await query.edit_message_text("Нет назначенных встреч.")
+            return
+        text = "📆 Встречи:\n\n"
+        for r in rows:
+            text += f"ID:{r[0]} — {r[2]} — {r[4]}\n{r[3]}\n---\n"
+        await query.edit_message_text(text)
+        return
+
+    if data == 'admin_view_msgs':
+        if str(query.from_user.id) != str(ADMIN_CHAT_ID):
+            await query.edit_message_text("Доступ только администратору.")
+            return
+        rows = db_execute("SELECT id, chat_id, username, text, created_at FROM messages ORDER BY created_at DESC LIMIT 200", fetch=True)
+        if not rows:
+            await query.edit_message_text("Нет сообщений.")
+            return
+        text = "💬 Сообщения пользователей (последние 200):\n\n"
+        for r in rows[:200]:
+            text += f"{r[2]}({r[1]}) — {r[3]}\n"
+        await query.edit_message_text(text)
+        return
+
+    if data == 'admin_edit_schedule':
+        if str(query.from_user.id) != str(ADMIN_CHAT_ID):
+            await query.edit_message_text("Доступ только администратору.")
+            return
+        await query.edit_message_text("Чтобы редактировать расписание, используй команды /add_class, /del_class, /list_schedule")
+        return
+
+    if data == 'admin_reset_db':
+        if str(query.from_user.id) != str(ADMIN_CHAT_ID):
+            await query.edit_message_text("Доступ только администратору.")
+            return
+        # удалим данные из таблиц (осторожно)
+        db_execute("DELETE FROM brawl_games")
+        db_execute("DELETE FROM meetings")
+        db_execute("DELETE FROM ppt_requests")
+        db_execute("DELETE FROM messages")
+        await query.edit_message_text("БД очищена (brawl_games, meetings, ppt_requests, messages).")
+        return
+
+
+# ---------- Brawl (игровой) flow ----------
+async def brawl_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Да, буду! 🔥", callback_data='yes_play')],
+        [InlineKeyboardButton("Возможно 🤔", callback_data='maybe_play')],
+        [InlineKeyboardButton("Статистика", callback_data='brawl_stats')],
+    ])
+    await update.message.reply_text("Будешь играть в Brawl Stars сегодня?", reply_markup=kb)
+
+
+async def brawl_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    username = user.username or user.first_name
+    chat_id = query.message.chat.id
+
+    if query.data == 'yes_play':
+        context.user_data['brawl_await_time'] = True
+        await query.edit_message_text("Во сколько играть? Введи в формате ЧЧ:ММ (например, 21:30)")
+
+    elif query.data == 'maybe_play':
+        db_execute("INSERT INTO brawl_games (username, chat_id, game_time, status, created_at) VALUES (?,?,?,?,?)",
+                   (username, chat_id, "", "maybe", datetime.now().isoformat()))
+        # increment maybe stat in memory
+        stats_inc('maybe', username)
+        await query.edit_message_text("Окей, отмечено как 'Возможно' 😉")
+        await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=f"🎮 @{username} возможно будет играть позже.")
+    elif query.data == 'brawl_stats':
+        # show stats from DB
+        rows = db_execute("SELECT status, COUNT(*) FROM brawl_games GROUP BY status", fetch=True) or []
+        total_yes = sum(r[1] for r in rows if r[0] == 'yes')
+        total_maybe = sum(r[1] for r in rows if r[0] == 'maybe')
+        text = f"📊 Статистика Brawl\n🔥 Да: {total_yes}\n🤔 Возможно: {total_maybe}"
+        await query.edit_message_text(text)
+
+
+def stats_inc(key: str, username: str):
+    # вспомогательная in-memory счётчик (можно расширить)
+    # Здесь мы не используем глобальную dict; DB хранит записи
+    pass  # placeholder
+
+
+# ---------- Обработка времени для Brawl (ввод пользователем) ----------
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    chat_id = update.message.chat.id
+    username = update.message.from_user.username or update.message.from_user.first_name
+    # сохраняем все входящие тексты в messages (лог)
+    db_execute("INSERT INTO messages (chat_id, username, text, created_at) VALUES (?,?,?,?)",
+               (chat_id, username, text, datetime.now().isoformat()))
+    # Если пользователь ввёл время для Brawl
+    if context.user_data.get('brawl_await_time'):
+        try:
+            now = datetime.now()
+            user_time = datetime.strptime(text, "%H:%M").replace(year=now.year, month=now.month, day=now.day)
+            if user_time < now:
+                user_time += timedelta(days=1)
+            db_execute("INSERT INTO brawl_games (username, chat_id, game_time, status, created_at) VALUES (?,?,?,?,?)",
+                       (username, chat_id, user_time.isoformat(), "yes", datetime.now().isoformat()))
+            await update.message.reply_text(f"Отлично! Жду тебя в игре в {user_time.strftime('%H:%M')} ⚔️")
+            await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=f"🎮 @{username} будет играть в {user_time.strftime('%H:%M')}")
+
+            # планируем напоминания: за 1 час и за 10 минут
+            schedule_game_reminders(context.application, chat_id, username, user_time)
+        except ValueError:
+            await update.message.reply_text("Неверный формат времени. Введи ЧЧ:ММ (например, 21:30).")
+        context.user_data['brawl_await_time'] = False
+        return
+
+    # Если пользователь пишет "🏠 Главная" и т.д. (ReplyKeyboard)
+    if text == "🏠 Главная":
+        await update.message.reply_text("Главное меню:", reply_markup=main_menu)
+        return
+    if text == "📅 Расписание":
+        await rasp_handler(update, context)
+        return
+    if text == "⌛ Сейчас":
+        await now_handler(update, context)
+        return
+    if text == "🎮 Brawl":
+        await brawl_menu(update, context)
+        return
+    if text == "🤝 Встречи":
+        await update.message.reply_text("Чтобы назначить встречу, используй /meet")
+        return
+    if text == "📝 Заявка: презентация":
+        await update.message.reply_text("Чтобы оставить заявку на презентацию, используй /request_ppt")
+        return
+    if text == "🕒 Мои напоминания":
+        # покажем список запланированных brawl игр для этого пользователя и встреч
+        rows = db_execute("SELECT id, game_time, status FROM brawl_games WHERE chat_id=? ORDER BY created_at DESC LIMIT 10",
+                          (chat_id,), fetch=True)
+        if not rows:
+            await update.message.reply_text("У тебя пока нет запланированных игр.")
+            return
+        text = "Твои игры:\n"
+        for r in rows:
+            gt = r[1] if r[1] else "(время не указано)"
+            text += f"ID:{r[0]} — {gt} — {r[2]}\n"
+        await update.message.reply_text(text)
+        return
+
+    # остальные тексты — сохраняем и подтверждаем прием
+    await update.message.reply_text("Сообщение получено и сохранено. Админ увидит его в панели.")
+
+
+# ---------- Встречи ----------
+async def meet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Создать встречу: введите в одну строку через | \nПример:\nТема: Подготовка к зачёту | 2025-09-20 19:30 | Библиотека | Короткая заметка"
+    )
+
+
+async def meet_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # если пользователь ввёл по формату - создаём встречу
+    text = update.message.text.strip()
+    if "|" not in text:
+        return
+    parts = [p.strip() for p in text.split("|")]
+    if len(parts) < 2:
+        return
+    title = parts[0]
+    try:
+        meeting_time = datetime.fromisoformat(parts[1])  # ожидаем 'YYYY-MM-DD HH:MM'
+    except Exception:
+        await update.message.reply_text("Неверный формат даты/времени. Ожидается YYYY-MM-DD HH:MM")
+        return
+    info = parts[2] if len(parts) >= 3 else ""
+    created_at = datetime.now().isoformat()
+    creator = update.message.chat.id
+    db_execute("INSERT INTO meetings (creator_chat_id, title, info, meeting_time, created_at) VALUES (?,?,?,?,?)",
+               (creator, title, info, meeting_time.isoformat(), created_at))
+    await update.message.reply_text(f"Встреча '{title}' создана на {meeting_time}. Участники будут уведомлены (при реализации приглашений).")
+    # уведомим админа
+    await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=f"[Встреча] {title} — {meeting_time} — {info}")
+
+
+# ---------- Заявки на презентацию ----------
+async def request_ppt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Оставить заявку на презентацию: Введите в одну строку через | \nПример:\nИммунология | 2025-09-25 | Нужны слайды по теме А"
+    )
+
+
+async def request_ppt_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    if "|" not in text:
+        return
+    parts = [p.strip() for p in text.split("|")]
+    if len(parts) < 2:
+        return
+    topic = parts[0]
+    deadline = parts[1]
+    note = parts[2] if len(parts) >= 3 else ""
+    requester = update.message.chat.id
+    db_execute("INSERT INTO ppt_requests (requester_chat_id, topic, deadline, note, created_at) VALUES (?,?,?,?,?)",
+               (requester, topic, deadline, note, datetime.now().isoformat()))
+    await update.message.reply_text("Заявка отправлена администратору.")
+    await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=f"[Заявка] {update.effective_user.username or update.effective_user.first_name}: {topic} — {deadline}\n{note}")
+
+
+# ---------- Напоминания по парам для пользователя ----------
+async def schedule_daily_class_reminders_for_user(app, chat_id: int):
+    """
+    Создаёт job'ы на сегодня для пользователя chat_id,
+    если у пользователя включены напоминания (по умолчанию включены).
+    Напоминание за 10 минут и в момент начала пары.
+    """
+    # проверка: пользователь есть и reminders_enabled
+    rows = db_execute("SELECT reminders_enabled FROM users WHERE chat_id=?", (chat_id,), fetch=True)
+    if not rows:
+        return
+    if rows[0][0] != 1:
+        return
+    today = date.today()
+    sch = get_schedule_for_day(GROUP, today)
+    now = datetime.now()
+    for it in sch:
+        st_dt = datetime.combine(today, parse_time_str(it['start']))
+        # напоминание за 10 минут
+        r10 = st_dt - timedelta(minutes=10)
+        if r10 > now:
+            app.job_queue.run_once(
+                class_reminder_callback,
+                when=r10,
+                data={"chat_id": chat_id, "subject": it['subject'], "start": it['start'], "when": "10 минут"}
+            )
+        # напоминание в момент начала
+        if st_dt > now:
+            app.job_queue.run_once(
+                class_reminder_callback,
+                when=st_dt,
+                data={"chat_id": chat_id, "subject": it['subject'], "start": it['start'], "when": "сейчас"}
+            )
+
+
+async def class_reminder_callback(context: ContextTypes.DEFAULT_TYPE):
+    d = context.job.data
+    chat_id = d['chat_id']
+    subject = d['subject']
+    start = d['start']
+    when = d['when']
+    text = f"⏰ Напоминание: пара {subject} начнётся в {start} ({when})."
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text)
+    except Exception as e:
+        logger.warning("Не удалось отправить напоминание: %s", e)
+
+
+# ---------- Вспомогательные команды для админа по расписанию ----------
+async def add_class_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Только админ
+    if str(update.effective_chat.id) != str(ADMIN_CHAT_ID):
+        await update.message.reply_text("Доступ запрещён.")
+        return
+    await update.message.reply_text("Добавить пару: введите в формате: weekday(0-6) | HH:MM | HH:MM | Subject | Room\nПример:\n0 | 08:00 | 08:50 | Медицина тарихы | 326")
+
+
+async def add_class_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(ADMIN_CHAT_ID):
+        return
+    text = update.message.text.strip()
+    if "|" not in text:
+        return
+    parts = [p.strip() for p in text.split("|")]
+    if len(parts) < 5:
+        await update.message.reply_text("Неверный формат.")
+        return
+    wd = int(parts[0])
+    st = parts[1]
+    en = parts[2]
+    subj = parts[3]
+    room = parts[4]
+    db_execute("INSERT INTO schedule (group_name, weekday, start_time, end_time, subject, room) VALUES (?,?,?,?,?,?)",
+               (GROUP, wd, st, en, subj, room))
+    await update.message.reply_text("Пара добавлена.")
+
+
+async def list_schedule_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(ADMIN_CHAT_ID):
+        await update.message.reply_text("Доступ запрещён.")
+        return
+    rows = db_execute("SELECT id, weekday, start_time, end_time, subject, room FROM schedule WHERE group_name=? ORDER BY weekday, start_time", (GROUP,), fetch=True)
+    if not rows:
+        await update.message.reply_text("Расписание пустое.")
+        return
+    text = "Расписание:\n"
+    for r in rows:
+        text += f"ID:{r[0]} wd:{r[1]} {r[2]}-{r[3]} {r[4]} (ауд.{r[5]})\n"
+    await update.message.reply_text(text)
+
+
+async def del_class_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(ADMIN_CHAT_ID):
+        await update.message.reply_text("Доступ запрещён.")
+        return
+    await update.message.reply_text("Удалить пару: введите /del_class ID")
+
+
+async def del_class_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.effective_chat.id) != str(ADMIN_CHAT_ID):
+        return
+    text = update.message.text.strip()
+    if not text.startswith("/del_class"):
+        return
+    parts = text.split()
+    if len(parts) != 2:
+        await update.message.reply_text("Использование: /del_class ID")
+        return
+    try:
+        cid = int(parts[1])
+        db_execute("DELETE FROM schedule WHERE id=?", (cid,))
+        await update.message.reply_text("Удалено.")
+    except Exception as e:
+        await update.message.reply_text("Ошибка: " + str(e))
+
+
+# ---------- Планирование напоминаний для Brawl игр ----------
+def schedule_game_reminders(app, chat_id: int, username: str, user_time: datetime):
+    now = datetime.now()
+    # за 1 час
+    r1 = user_time - timedelta(hours=1)
+    if r1 > now:
+        app.job_queue.run_once(
+            lambda ctx: send_game_reminder(ctx, chat_id, username, user_time, "1 час"),
+            when=r1
+        )
+    # за 10 минут
+    r2 = user_time - timedelta(minutes=10)
+    if r2 > now:
+        app.job_queue.run_once(
+            lambda ctx: send_game_reminder(ctx, chat_id, username, user_time, "10 минут"),
+            when=r2
+        )
+
+
+async def send_game_reminder(ctx, chat_id, username, game_time, when_str):
+    try:
+        await ctx.bot.send_message(chat_id=chat_id, text=f"⏰ Напоминание: @{username}, твоя игра в Brawl начнётся в {game_time.strftime('%H:%M')} (через {when_str}).")
+        await ctx.bot.send_message(chat_id=ADMIN_CHAT_ID, text=f"[Напоминание Brawl] @{username} через {when_str} — {game_time.strftime('%H:%M')}")
+    except Exception as e:
+        logger.warning("send_game_reminder failed: %s", e)
+
+
+# ------------------ ИНИЦИАЛИЗАЦИЯ ------------------
+def main():
+    init_db()
+    default_schedule_fill()
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    # Команды
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("rasp", rasp_handler))
+    app.add_handler(CommandHandler("now", now_handler))
+    app.add_handler(CommandHandler("meet", meet_command))
+    app.add_handler(CommandHandler("request_ppt", request_ppt_command))
+    app.add_handler(CommandHandler("add_class", add_class_cmd))
+    app.add_handler(CommandHandler("list_schedule", list_schedule_cmd))
+    app.add_handler(CommandHandler("del_class", del_class_cmd))
+
+    # CallbackQuery
+    app.add_handler(CallbackQueryHandler(callback_query_handler))
+    app.add_handler(CallbackQueryHandler(brawl_callback_handler, pattern="^yes_play|maybe_play|brawl_stats$"))
+
+    # Text handler (general)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+
+    # Meeting creation (detect patterns)
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"\|") & filters.Regex(r"\d{4}-\d{2}-\d{2}"), meet_text_handler))
+    # PPT requests (format with |)
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"\|") & ~filters.Regex(r"\d{4}-\d{2}-\d{2}"), request_ppt_text))
+
+    # Admin schedule add text
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(r"^\d\s*\|"), add_class_text))
+    # Admin delete class (simple)
+    app.add_handler(MessageHandler(filters.Regex(r"^/del_class\s+\d+"), del_class_id))
+
+    # Start the bot
+    logger.info("Бот запущен...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    init_db()  # Создаём БД, если её нет
+    insert_initial_schedule()  # Первоначальные данные
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("about", about_handler))
+    app.add_handler(CommandHandler("rasp", rasp_handler))
+    app.add_handler(CommandHandler("now", now_handler))
+
+    # Добавляем callback'и
+    app.add_handler(CallbackQueryHandler(rasp_callback, pattern="rasp_"))
+    app.add_handler(CallbackQueryHandler(back_to_schedule_menu, pattern="back_to_schedule_menu"))
+
+    # Для домашек
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, hw_save_task))
+
+    logger.info("Bot started!")
+    app.run_polling()
